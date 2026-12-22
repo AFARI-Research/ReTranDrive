@@ -1,0 +1,35 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+*egg*
+.DS_Store
+
+# Local editor and environment files
+.vscode/
+.idea/
+.env
+.env.*
+
+# Python/build artifacts
+build/
+dist/
+
+# Large datasets, maps, checkpoints, and generated experiment outputs
+/weights/
+/ckpt/
+/dataset/
+/exp/
+/lightning_logs/
+/navsim1_pdm_scores/
+/logs/
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.safetensors
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.csv
+*.log

@@ -1,0 +1,55 @@
+ReTranDrive
+Copyright 2026 Afari Intelligent Drive
+
+This product includes software developed at Afari Intelligent Drive, released
+under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components vendored or derived in this repository retain the
+licenses of their upstream sources:
+
+------------------------------------------------------------------------------
+Apache License, Version 2.0
+------------------------------------------------------------------------------
+
+nuplan-devkit  --  Copyright 2021 Motional
+    https://github.com/motional/nuplan-devkit
+    Vendored in full at:
+      nuplan-devkit/
+      (see nuplan-devkit/LICENSE.txt)
+
+internvl_chat (files derived from InternLM2 and Phi-3)  --  Copyright the
+InternLM team, Microsoft, and the HuggingFace Inc. team
+    Vendored at:
+      navsim/agents/retrandrive/encoders/vlm/internvl_chat/
+    Individual source files retain their original Apache-2.0 headers.
+
+Portions of the agent and feature definitions are adapted from NAVSIM / DrivoR
+(https://github.com/valeoai/DrivoR) and ReCogDrive
+(https://github.com/xiaomi-research/recogdrive); files adapted from DrivoR retain
+their original "Copyright (c) Valeoai-Model. All Rights Reserved." headers.
+
+navsim/planning/script/run_pdm_score_multi_gpu.py  --  Copyright (c) 2025
+NVIDIA CORPORATION & AFFILIATES (SPDX-License-Identifier: Apache-2.0),
+retained in the file header.
+
+------------------------------------------------------------------------------
+MIT License
+------------------------------------------------------------------------------
+
+internvl_chat  --  Copyright (c) 2024 OpenGVLab (Shanghai AI Laboratory)
+    https://github.com/OpenGVLab/InternVL
+    Vendored at:
+      navsim/agents/retrandrive/encoders/vlm/internvl_chat/
+    Individual source files retain their original MIT License headers.
+
+------------------------------------------------------------------------------
+Model weights
+------------------------------------------------------------------------------
+
+The released checkpoints were trained on the NAVSIM / OpenScene dataset and are
+therefore distributed under CC BY-NC-SA 4.0, inheriting the dataset's
+non-commercial terms. They are provided for academic and non-commercial research
+use only.
+
+    NAVSIM dataset  --  https://github.com/autonomousvision/navsim
+    CC BY-NC-SA 4.0  --  https://creativecommons.org/licenses/by-nc-sa/4.0/

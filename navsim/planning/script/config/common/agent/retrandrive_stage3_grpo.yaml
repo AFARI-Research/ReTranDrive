@@ -1,0 +1,373 @@
+# Stage 3: DiffGRPO post-training of the AE on top of a Stage 2 checkpoint.
+#
+# Live. The `grpo:` block is read by the diffusion decoder (rollout, log-probs, BC anchor) and by
+# RetrandriveLoss (reward, advantage, discount) -- one block, two readers, no duplicated values.
+_target_: navsim.agents.retrandrive.retrandrive_agent.RetrandriveAgent
+
+config:
+
+  ####################
+  # Trajectory / proposal config
+  proposal_num: 64 # number of proposals (trajectories)
+  num_poses: 8 # size of the trajectories
+  long_trajectory_additional_poses: 2
+  ref_num: 4 # number of refining steps
+  scorer_ref_num: 4
+  shared_refiner: false
+  num_scene_tokens: 16
+  one_token_per_traj: true
+  full_history_status: false
+
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    time_horizon: 4
+    interval_length: 0.5
+
+  ####################
+  # Stage1: Autoregressive decoder
+  ar_decoder_num_layers: 1
+  ar_bicycle_dt: 0.5
+  scorer_detach_proposals: true
+  pdm_score_detach_proposals: true
+
+  ####################
+  # Stage2: Diffusion decoder
+  use_diffusion_decoder: true
+  # Stage 3 updates the DiT and the scorer only: the VLA is already frozen (its hidden
+  # states come from the cache), and the AR head has to stay frozen because it defines the
+  # 64-proposal group the advantage is computed over. Let it move and the group
+  # distribution drifts under the objective that is measuring it.
+  train_diffusion_decoder_only: true
+  train_scorer: true
+  diffusion_type: "ddim" # optional: flow_matching
+  diffusion_num_layers: 12
+  diffusion_num_heads: 8
+  diffusion_d_ffn: 1024
+  diffusion_delta_scale: 1.0
+  diffusion_eval_noise_seed: 27
+  diffusion_ego_status_dim: 8
+  diffusion_vlm_hidden_dim: 1536
+  diffusion_use_ar_proposal_tokens: false
+  # DDIM-specific
+  ddim_num_train_timesteps: 1000
+  ddim_beta_schedule: "scaled_linear"
+  diffusion_num_inference_steps: 12
+  # Flow-matching-specific
+  flow_matching_num_timestep_buckets: 1000
+  flow_matching_noise_beta_alpha: 1.5
+  flow_matching_noise_beta_beta: 1.0
+  flow_matching_noise_scale: 0.999
+
+  ####################
+  # Stage3: DiffGRPO
+  #
+  # eta>0 is what makes this stage possible at all. At eta=0 the DDIM map x_T -> x_0 is
+  # deterministic, every step is a Dirac delta, and there is no per-step density to write a
+  # policy gradient against. eta>0 makes each step a diagonal Gaussian with closed-form mean
+  # and sigma, which is the DDPO/DPPO formulation.
+  ddim_sampling_eta: 1.0
+  # Deployment and validation run at eta=0 even though training is at eta=1. This deliberately
+  # samples a different distribution than the objective was written against, and the measurement
+  # says do it anyway:
+  #   * at eta>0 every DDIM step draws from the *global* RNG, which diffusion_eval_noise_seed does
+  #     not pin (it fixes x_T only, per token). So an eta=1 score depends on how the eval was
+  #     sharded -- 0.942971 on 6 ranks vs 0.941797 on 8, identical weights. That 0.00117 is the
+  #     size of a whole training epoch's effect, and it hid the advantage_normalize=none result
+  #     for two days.
+  #   * the mismatch costs nothing. 08.18_21.24 epoch=02 scores 0.941866 at eta=1 and 0.944038 at
+  #     eta=0 on full navtest -- deploying deterministically is *better*, not a compromise.
+  #   * at eta=0 the sampler makes no global-RNG draw, so switching the val loop on leaves the
+  #     training RNG stream bit-identical to a run with validation off.
+  ddim_eval_sampling_eta: 0.0
+  grpo:
+    enabled: true
+    # The group is K stochastic draws of the SAME scene: one anchor set, K initial noises, K
+    # rollouts. NOT the 64 AR proposals -- those are 64 different *conditionings*, and no
+    # per-sample target can express "be the other conditioning". That was the first version of
+    # this stage and it is a fixed point. Measured within-anchor reward std at the deployed
+    # mode over 300 navtrain scenes is 0.0062, non-zero, which is the whole precondition.
+    group_size: 8
+    # Reward of one draw = the true PDM score of the trajectory the frozen scorer actually
+    # deploys for that draw. That is the deployed metric itself, so the objective is aligned
+    # with navtest by construction, and the simulator cost stays at batch x K instead of
+    # batch x K x 64. Scoring all 64 would optimize the *pool mean* -- which is what the
+    # earlier pool-RWR attempt did when it lost 0.0137 (0.9348 vs 0.9485).
+    reward: deployed_pdm_score
+    # Progress is where the entire gap lives: over 300 navtrain scenes the oracle pick beats
+    # the deployed pick by +0.0388 on ego_progress and by <=0.0033 on every other sub-metric.
+    # recogdrive raised its RL-stage progress weight to 10.0 (from 5.0) -- deliberately NOT
+    # followed here. At 10.0 the reward values 1 unit of EP at 2 units of TTC while deployment
+    # values them 1:1, which halves the penalty on exactly the progress-for-safety trade that
+    # lost all four earlier RL runs. Measured on this repo: ep37 vs ep39 of the Stage 2 run
+    # differ by EP +0.0088 / TTC -0.0107, worth -0.0057 deployed but only -0.0029 under a
+    # progress weight of 10. Keeping this at 5.0 makes `grpo_reward` and `grpo_deployed_score`
+    # the same quantity, so a rising reward curve is unambiguously a rising navtest score.
+    # The advantage is group-normalized, so EP still dominates the gradient wherever it
+    # dominates the within-group variance -- which the 0.0388 figure above says it does.
+    reward_progress_weight: 5.0
+    # The other two weighted channels of the reward. Separate keys rather than reusing
+    # `config.ttc`/`config.comfort`, which are ALSO the scorer head's argmax weights
+    # (decoders/decoder_score/score.py:302) -- retuning those changes which trajectory is
+    # deployed, so a reward experiment run through them cannot be attributed. Defaults equal
+    # `config.ttc`/`config.comfort`, so `grpo_reward` stays identical to `grpo_deployed_score`.
+    reward_ttc_weight: 5.0
+    reward_comfort_weight: 2.0
+    # Exact EPDMS two-frame comfort against the frozen Stage-2 trajectory deployed 0.5 s earlier.
+    # The cache stores absolute simulated states; unpaired tokens waive this weight.
+    reward_ec_weight: 2.0
+    # Shape of that EC term. `binary` is the EPDMS pass/fail itself, which is what every recorded
+    # Stage 3 run used. `continuous` keeps the same overlap and the same four RMS ratios but scores
+    # each as `1 - min(rms / threshold, 1)` and averages them, so a trajectory that misses one
+    # threshold loses a quarter of the term and still has a gradient through it. Reward-only: the
+    # EPDMS metric and the scorer head are boolean either way.
+    reward_ec_mode: binary
+    # Where the transition reward's reference trajectory comes from, i.e. which trajectory
+    # `EC(current, reference)` measures the current draw against:
+    #
+    #   stage2  the frozen Stage-2 checkpoint's deployment 0.5 s earlier, read from the reference
+    #           cache below -- a fixed target the policy is pulled towards.
+    #   policy  the *live* policy's own deployment on the previous observation frame, rolled out
+    #           inside the same forward. Nothing about it is cached across steps, so the reference
+    #           moves with the policy, and the reward becomes a preference between two of the
+    #           policy's own outputs rather than a distance to a fixed one.
+    #
+    # Cost: `policy` re-runs the image backbone and one 1-draw sampler rollout per step, roughly
+    # the size of half a forward. That is why it is off by default.
+    reward_ec_reference: stage2
+    # Only read with reward_ec_reference=policy. False leaves the transition advantage pointing at
+    # the current draw alone. True also lets it move the reference, so the two ends of the
+    # transition are no longer independent. This is the credit-assignment ablation's third arm.
+    #
+    # The reference is one trajectory shared by all K draws, so the signed weighting
+    # `sum_k A_k * log pi_ref` is identically zero (the advantage is group-centred by
+    # construction) and would reproduce the middle arm exactly. What does not cancel is the
+    # group's shortfall, so the reference is charged with `sum_k min(A_k, 0)` -- see the full
+    # derivation in RetrandriveLoss._grpo_loss_bundle.
+    reward_ec_ref_gradient: false
+    ec_reference_cache_path: ${oc.env:NAVSIM_EC_REFERENCE_CACHE,null}
+    # (r - mean_k r) / <scale> over one scene's K draws only. The baseline is always the group's own
+    # mean; this key picks the scale, and it is the knob that decides what the gradient is *about*.
+    #
+    #   group  divide by the group's own std -- textbook GRPO, what runs up to 08.17_19.08 used.
+    #   none   divide by the fixed `advantage_scale` below, so raw reward differences survive.
+    #
+    # `group` rescales every group to |advantage| ~ 1, which erases how much the scene was worth. A
+    # group where one draw collides has reward std ~0.34; a group whose draws differ only in progress
+    # has ~0.006; after each is divided by its own std both enter the gradient at the same magnitude.
+    # The measured `grpo_reward_std` of 0.0062 means the progress-only kind is ~98% of active groups,
+    # so ~98% of the gradient mass says "go faster" -- and the 08.17 run's best epoch did exactly
+    # that on navtest: EP +2.43, TTC -1.33, NC -0.27, DAC -0.32.
+    #
+    # MEASURED, and this key is now settled at `none`. Two 4-epoch arms off the same Stage 2 init
+    # differing in this value; full navtest at eta=0, paired per-token t over 12146 tokens:
+    #                  ep0       ep1       ep2       ep3     4-epoch mean
+    #   none         0.942006  0.942709  0.944038  0.942848   0.942900  (t=+2.37 vs Stage 2)
+    #   group        0.941545  0.942176  0.942766  0.941603   0.942023  (t=+1.52)
+    #   none-group   +0.00046  +0.00053  +0.00127  +0.00125   +0.00088  (t=+2.14)
+    # `none` wins every epoch, and its margin roughly doubles in the second half -- the divisor
+    # change compounds over training rather than acting as a one-off rescale. No individual epoch's
+    # delta is significant on its own (t <= 1.88); only the pooled one is, which is why the 0.944038
+    # peak should not be quoted alone. Reward reweighting cannot substitute for this: the divisor sits
+    # downstream of every reward weight.
+    # Caveat: the two arms ran on 6 and 8 GPUs, and the pre-08.20 T_max bug made both peak LR and the
+    # cosine shape depend on GPU count, so +0.00088 carries an LR confound. The mechanism above is
+    # independent of LR and `none` wins at all four epochs, which is why the verdict stands anyway.
+    advantage_normalize: none
+    # Only read when advantage_normalize=none: the fixed divisor. It sets the effective step size, so
+    # it is picked to leave the common case where it already was -- mean |r - mean_k r| over a
+    # progress-only group is ~0.004, so 5e-3 keeps those groups near |advantage| ~ 1 exactly as
+    # `group` mode did, and the change is purely that rare expensive groups now get louder instead of
+    # being flattened down to join them. `grpo_advantage` is the check: it should stay in the same
+    # ballpark as the `group`-mode runs, and if it collapses or explodes this constant is wrong.
+    advantage_scale: 5.0e-3
+    # Cap on |advantage|, null to disable. Unlike `logprob_clamp` this kills no gradient -- the
+    # advantage is a no_grad coefficient, so the clamp only bounds how far one group can move the
+    # policy in a single step. At 5e-3 a collision group reaches ~60, which is a 60x step through one
+    # minibatch; 10 still lets it outweigh a progress wobble by an order of magnitude, which is the
+    # entire point, without letting one scene own the update.
+    advantage_clip: 10.0
+    # Floor on the group std, so a degenerate group gives 0/eps = 0 rather than 0/0.
+    advantage_eps: 1.0e-4
+    # Groups whose K draws all score identically give advantage exactly 0. Dropping them from
+    # the mean instead of averaging them in keeps the gradient magnitude independent of how
+    # many easy scenes the batch happened to contain (61.7% of navtrain scenes have zero gap).
+    drop_degenerate_groups: true
+    # Single-step on-policy: the chain is resampled from the current policy every step, so the
+    # importance ratio is identically 1 and a PPO clip would be a no-op. The BC anchor below is
+    # what bounds the update instead.
+    # BC anchor to the frozen Stage 2 policy -- the leash. recogdrive uses its reference policy
+    # as a distillation teacher rather than a KL/ratio reference: the live policy maximizes the
+    # log-prob of chains sampled from the frozen one. Without a leash the earlier RWR run let
+    # the pool collapse toward the safest trajectory.
+    bc_coef: 0.1
+    # How many of the 64 modes the BC anchor is evaluated on per step. Each one costs a full teacher
+    # rollout plus a log-prob pass, and the anchor is a leash rather than the objective, so a fresh
+    # random subset each step buys the same mean at 1/8 the cost.
+    bc_num_modes: 8
+    # No `reference_checkpoint` key: the teacher is a deepcopy of the decoder taken at the
+    # first training step, which IS `checkpoint_path` below, loaded before the first optimizer
+    # step. A second path would only be a way for the two to disagree. This is also why a mid-run
+    # Lightning resume is not supported for Stage 3.
+    # Sigma floor for the log-prob only, read by the decoder as `grpo_min_logprob_std`. The
+    # final DDIM step has variance ~0, so its true log-density is O(-log 1e-10) and would swamp
+    # the sum while carrying no information about the policy. Measured raw per-step sigmas at
+    # eta=1 fall 0.89 -> 0.72 -> ... -> 0.01 -> 0.00, so the floor binds on the last two steps.
+    min_logprob_denoising_std: 0.1
+    # Step i of n is scaled by gamma^(n-1-i): the LAST step keeps 1.0 and the first gets 0.6^11.
+    # That is deliberate and matches recogdrive. The late steps are where x_0 is actually decided;
+    # the earliest sit at near-pure noise, where the step is almost independent of the reward, so
+    # weighting them fully adds variance without signal.
+    gamma_denoising: 0.6
+    # Clamp on the log-prob, applied PER DIMENSION -- the loss divides the summed density by
+    # num_poses * 3 = 24 first. At the 0.1 sigma floor a perfectly matched sample sits at +1.38 per
+    # dim and a 3-sigma one at -3.1, so this range never binds in normal operation. It KILLS the
+    # gradient outside the range, so it is a last-resort stabilizer, left wide on purpose.
+    logprob_clamp: [-20.0, 5.0]
+
+  ####################
+  # VLM feature cache
+  use_vlm_feature_cache: true
+  vlm_feature_cache_path: ""
+  vlm_feature_cache_format: gz
+  vlm_feature_cache_name: internvl_feature
+  vlm_hidden_key: last_hidden_state
+
+  ####################
+  # PDM scoring weights
+  noc: 1.0
+  dac: 1.0
+  ddc: 0.0
+  ttc: 5.0
+  ep: 5.0
+  comfort: 2.0
+
+  ####################
+  # Transformer feature dims
+  tf_d_model: 256 # general feature size of the model
+  tf_d_ffn: 1024 # hidden size of the heads
+
+  ####################
+  # Sensor config
+  cam_f0: [3]
+  cam_l0: [3]
+  cam_l1: []
+  cam_l2: []
+  cam_r0: [3]
+  cam_r1: []
+  cam_r2: []
+  cam_b0: [3]
+  lidar_pc: []
+
+  ####################
+  # Image branch params
+  image_size: [1148, 672] # input image size
+
+  image_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    focus_front_cam: false
+    use_feature_pooling: false
+    compress_fc: false
+
+  ####################
+  # Lidar branch params
+  lidar_min_x: -35
+  lidar_max_x: 35
+  lidar_min_y: -35
+  lidar_max_y: 35
+  lidar_image_size: [518, 518] # input image size
+  lidar_hist_max_per_pixel: 5
+  lidar_max_height: 100.0
+  lidar_split_height: 0.2
+  lidar_use_ground_plane: true
+  lidar_backbone:
+    model_name: timm/vit_small_patch14_reg4_dinov2.lvd142m
+    model_weights: weights/vit_small_patch14_reg4_dinov2.lvd142m/model.safetensors
+    use_lora: true
+    finetune: false
+    lora_rank: 32
+    in_chans: 2 # 2 if use ground plane, 1 otherwise
+
+  ####################
+  # Scorer / refiner params
+  double_score: false
+  agent_pred: false
+  area_pred: false
+  bev_map: false
+  bev_agent: false
+  refiner_num_heads: 1
+  refiner_ls_values: 0.0
+  scorer_use_serial_vlm_context: false
+  scorer_use_mode_cross_attention: false
+  scorer_mode_cross_attn_heads: null
+
+
+####################
+# Loss weights
+# The AR head and the aux heads are frozen in Stage 3, so their terms only burn compute -- zeroed.
+#
+# `final_score_weight` stays on because `train_scorer: true`: the scorer keeps learning to rank the
+# proposals the moving policy now produces, and its supervision is the simulator reward that the
+# GRPO branch already pays for.
+#
+# The two IL terms are 0.0 and must stay 0.0. They are *structurally* dead in this stage, not merely
+# down-weighted: the GRPO branch samples through `sample_chain`, which detaches, and returns no
+# `diffusion_aux_list`, so `diffusion_loss` and `diffusion_trajectory_loss` are both identically
+# zero. Non-zero weights here would look like an IL anchor and be nothing. The BC term inside `grpo`
+# is the anchor, and it is a better one -- it leashes the policy to the frozen Stage 2 *policy*
+# rather than to the human trajectory that Stage 2 already beats on progress.
+loss:
+  _target_: navsim.agents.retrandrive.losses.loss.RetrandriveLoss
+  trajectory_weight: 0.0
+  inter_weight: 0.0
+  sub_score_weight: 0.0
+  final_score_weight: 1.0
+  pred_ce_weight: 0.0
+  pred_l1_weight: 0.0
+  pred_area_weight: 0.0
+  prev_weight: 0.0
+  agent_class_weight: 0.0
+  agent_box_weight: 0.0
+  bev_semantic_weight: 0.0
+  div_weight: 0.0
+  diffusion_loss_weight: 0.0
+  diffusion_trajectory_loss_weight: 0.0
+  grpo_weight: 1.0
+
+####################
+# Checkpoint
+# Stage 3 starts from the Stage 2 result in full; set checkpoint_path accordingly.
+# strict=False because the GRPO head does not exist in a Stage 2 checkpoint.
+checkpoint_path: ''
+checkpoint_strict_load: false
+
+####################
+# Optimizer / scheduler
+# RL post-training, not a fresh fit: 2e-4 over 40 epochs was the Stage 2 recipe, and reusing
+# it here would erase the Stage 2 weights before the reward signal could steer anything.
+lr_args:
+  name: AdamW
+  base_lr: 2e-5
+  base_batch_size: 64
+scheduler_args:
+  num_epochs: 4  # single source of truth for Lightning max_epochs + LR scheduler
+
+####################
+# Runtime / training
+batch_size: ${dataloader.params.batch_size}
+num_gpus: 8 # the batchsize is per gpu --> need to update for steps
+# null = follow RETRANDRIVE_ENABLE_RAY env (default on for training). PDM eval sets agent.enable_ray=false.
+enable_ray: null
+
+progress_bar: false # default progress bar. if false replace by a console print every N iterations
+console_log_every_n_steps: 100
+
+# Keep a second checkpoint tracking the best `val/score_epoch`. Only 4 epochs exist in this stage
+# and they span 94.20-94.40 on navtest, so `last.ckpt` is a coin flip -- and picking the best of
+# them *on navtest* is selection on the test set. This is the way out of that. Needs
+# trainer.params.limit_val_batches > 0, which is 0.0 in default_training.yaml, so it stays false
+# here; enable both together when using this option.
+best_val_checkpoint: false
