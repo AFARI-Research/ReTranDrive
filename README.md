@@ -10,6 +10,8 @@ Liang Zheng<sup>2</sup>, Chong Zhao<sup>2</sup>, Feiyang Tan<sup>2</sup>
 Project Leader. ✉ Corresponding author (songji@qianli-drive.com).
 
 International Conference on Learning Representations (ICLR) 2027
+
+[![arXiv](https://img.shields.io/badge/arXiv-2612.38559-B31B1B.svg)](https://arxiv.org/abs/2612.38559)
 </div>
 
 The official implementation of **ReTranDrive**, a reinforced transition-aware framework for
@@ -21,6 +23,7 @@ simulator-verifiable transition reward during reinforcement.
 
 ## News
 
+* `[2026/12/23]` Our paper was released on [arXiv](https://arxiv.org/abs/2612.38559).
 * `[2026/12/22]` Model weights were released at [Hugging Face](https://huggingface.co/AFARI-Research/ReTranDrive/tree/main) and [ModelScope](https://modelscope.cn/models/AFARI/ReTranDrive).
 * `[2026/12/17]` ReTranDrive was accepted to ICLR 2027.
 
@@ -74,10 +77,14 @@ If this repository is useful for your research, please cite:
 
 ```bibtex
 @inproceedings{wang2027retrandrive,
-  title     = {ReTranDrive: A Reinforced Transition-Aware Framework for Vision-Language-Action Autonomous Driving},
-  author    = {Rongjing Wang and Ji Song and Hao Chen and Yanghui Lin and Liang Zheng and Chong Zhao and Feiyang Tan},
-  booktitle = {ICLR},
-  year      = {2027}
+  title         = {ReTranDrive: A Reinforced Transition-Aware Framework for Vision-Language-Action Autonomous Driving},
+  author        = {Rongjing Wang and Ji Song and Hao Chen and Yanghui Lin and Liang Zheng and Chong Zhao and Feiyang Tan},
+  booktitle     = {ICLR},
+  year          = {2027},
+  eprint        = {2612.38559},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV},
+  url           = {https://arxiv.org/abs/2612.38559}
 }
 ```
 
